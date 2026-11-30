@@ -506,6 +506,7 @@ end
 end
 
 local vehiculoTab = Window:CreateTab("Vehiculo Mod")
+
 vehiculoTab:CreateSection("Velocidad")
 vehiculoTab:CreateSlider({ Name = "Velocidad Maxima", Range = {10,2000}, Increment = 10, Suffix = " mph", CurrentValue = 100,
     Callback = function(value) setVehicleAttribute("MaxSpeed", value) end })
@@ -577,6 +578,679 @@ vehiculoTab:CreateParagraph({
     Title = "Instrucciones",
     Content = isMobile and "MOVIL: T=Completo | Q=Adelante | R=Atras\nArrastra para mover" or "PC: Q=Adelante | R=Atras | T=Completo"
 })
+
+
+if getgenv().TAXI_AF_ACTIVE and getgenv().TAXI_AF_STOP then
+    pcall(getgenv().TAXI_AF_STOP)
+    task.wait(0.4)
+end
+getgenv().TAXI_AF_ACTIVE = false
+
+local Players = game:GetService('Players')
+local Workspace = game:GetService('Workspace')
+local ReplicatedStorage = game:GetService('ReplicatedStorage')
+local lp = Players.LocalPlayer
+
+local WorksNet = require(ReplicatedStorage.Shared.Works.Net)
+local TaxiNet = require(ReplicatedStorage.Shared.Works.Taxi.Net)
+
+local running = false
+local token = 0
+local conn = nil
+local fares = {}
+local ride = nil
+local stats = { boards = 0, rides = 0, drops = 0, bails = 0, cents = 0 }
+
+local baseSpeed = 100
+local farmEnabled = false
+
+local disabledParts = {}
+local movers = {}
+local worldCollision = {}
+local worldCollisionWatchers = {}
+local worldCollisionConn = nil
+local collisionCar = nil
+local bv = nil
+local bav = nil
+local hoverY = nil
+
+getgenv().TAXI_AF_STATS = stats
+
+ function clamp(v, a, b) return math.max(a, math.min(b, v)) end
+
+ function setSpeed(v)
+    local n = tonumber(v)
+    if not n and type(v) == 'string' then
+        n = tonumber(v:match('[%d%.]+'))
+    end
+    if n then baseSpeed = clamp(n, 10, 220) end
+    return baseSpeed
+end
+
+ function dropConn()
+    if not conn then return end
+    pcall(function()
+        if type(conn.disconnect) == 'function' then
+            conn.disconnect()
+        elseif type(conn.Disconnect) == 'function' then
+            conn:Disconnect()
+        end
+    end)
+    conn = nil
+end
+
+ function ensureStreamed(pos, waitTime)
+    if not pos then return end
+    task.spawn(function()
+        pcall(function() lp:RequestStreamAroundAsync(pos, 5) end)
+    end)
+    task.wait(waitTime or 0.4)
+end
+
+ function rootOf(car)
+    local part = car and car.PrimaryPart
+    if not part then part = car and car:FindFirstChildWhichIsA('BasePart') end
+    if not part then return nil end
+    return part.AssemblyRootPart or part
+end
+
+ function findCar()
+    local folder = Workspace:FindFirstChild('Vehicles')
+    if not folder then return nil end
+    for _, model in ipairs(folder:GetChildren()) do
+        if model:GetAttribute('OwnerUserId') == lp.UserId
+            and model:GetAttribute('WorkVehicle') == 'tardery-taxi' then
+            return model
+        end
+    end
+    return nil
+end
+
+ function clearPassable()
+    for part, state in pairs(disabledParts) do
+        pcall(function() part.CanCollide = state end)
+        disabledParts[part] = nil
+    end
+end
+
+ function clearMovers()
+    for _, obj in pairs(movers) do pcall(function() obj:Destroy() end) end
+    movers = {}
+    bv = nil
+    bav = nil
+end
+
+ function isCarPart(car, part)
+    return car ~= nil and part ~= nil and part:IsDescendantOf(car)
+end
+
+ function ensureMovers(car)
+    local root = rootOf(car)
+    if not root then return false end
+    if hoverY == nil then hoverY = root.Position.Y end
+    if bv and bav and bv.Parent == root and bav.Parent == root then return true end
+    clearMovers()
+    bv = Instance.new('BodyVelocity')
+    bv.MaxForce = Vector3.new(2e6, 9e5, 2e6)
+    bv.Velocity = Vector3.new(0, 0, 0)
+    bv.Parent = root
+    movers[#movers + 1] = bv
+    bav = Instance.new('BodyAngularVelocity')
+    bav.MaxTorque = Vector3.new(4e5, 1e6, 4e5)
+    bav.AngularVelocity = Vector3.new(0, 0, 0)
+    bav.Parent = root
+    movers[#movers + 1] = bav
+    return true
+end
+
+ function applyMotion(root, hx, hz, yawRate)
+    if not root or not bv or not bav then return end
+    local dy = hoverY and (hoverY - root.Position.Y) or 0
+    local vy = clamp(dy * 3, -10, 14)
+    local dampX = clamp(-root.AssemblyAngularVelocity.X * 0.8, -1.5, 1.5)
+    local dampZ = clamp(-root.AssemblyAngularVelocity.Z * 0.8, -1.5, 1.5)
+    pcall(function()
+        bv.Velocity = Vector3.new(hx, vy, hz)
+        bav.AngularVelocity = Vector3.new(dampX, yawRate or 0, dampZ)
+    end)
+end
+
+ function holdStill(root)
+    applyMotion(root, 0, 0, 0)
+end
+
+ function unregisterWorldPart(part, restore)
+    local watcher = worldCollisionWatchers[part]
+    if watcher then
+        pcall(function() watcher:Disconnect() end)
+        worldCollisionWatchers[part] = nil
+    end
+
+    local original = worldCollision[part]
+    if original ~= nil then
+        if restore then
+            pcall(function() part.CanCollide = original end)
+        end
+        worldCollision[part] = nil
+    end
+end
+
+ function registerWorldPart(part)
+if not part or not part:IsA('BasePart') then return end
+
+    if collisionCar and isCarPart(collisionCar, part) then
+        unregisterWorldPart(part, true)
+        return
+    end
+
+    if worldCollision[part] == nil then
+        worldCollision[part] = part.CanCollide
+    end
+
+    pcall(function()
+        if part.CanCollide then part.CanCollide = false end
+    end)
+
+    if not worldCollisionWatchers[part] then
+        worldCollisionWatchers[part] = part:GetPropertyChangedSignal('CanCollide'):Connect(function()
+            if not running then return end
+
+            if collisionCar and isCarPart(collisionCar, part) then
+                unregisterWorldPart(part, true)
+                return
+            end
+
+            if part.Parent and part.CanCollide then
+                pcall(function() part.CanCollide = false end)
+            end
+        end)
+    end
+end
+
+ function disableWorldCollisions(car)
+    collisionCar = car
+
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA('BasePart') then
+            if isCarPart(car, obj) then
+                unregisterWorldPart(obj, true)
+            else
+                registerWorldPart(obj)
+            end
+        end
+    end
+end
+
+ function watchStreamedWorld(car, myToken)
+    collisionCar = car
+
+    if worldCollisionConn then
+        pcall(function() worldCollisionConn:Disconnect() end)
+        worldCollisionConn = nil
+    end
+
+    worldCollisionConn = Workspace.DescendantAdded:Connect(function(obj)
+        if not running or token ~= myToken or not obj:IsA('BasePart') then return end
+
+        task.defer(function()
+            if not running or token ~= myToken or not obj.Parent then return end
+
+            local currentCar = findCar()
+            if currentCar then collisionCar = currentCar end
+            registerWorldPart(obj)
+        end)
+    end)
+
+    task.spawn(function()
+        while running and token == myToken do
+            local currentCar = findCar()
+            if currentCar then
+                disableWorldCollisions(currentCar)
+            end
+            task.wait(0.5)
+        end
+    end)
+end
+
+ function restoreWorldCollisions()
+    local restored = 0
+
+    if worldCollisionConn then
+        pcall(function() worldCollisionConn:Disconnect() end)
+        worldCollisionConn = nil
+    end
+
+    for part, _ in pairs(worldCollision) do
+        unregisterWorldPart(part, true)
+        restored += 1
+    end
+
+    for part, watcher in pairs(worldCollisionWatchers) do
+        pcall(function() watcher:Disconnect() end)
+        worldCollisionWatchers[part] = nil
+    end
+
+    collisionCar = nil
+    return restored
+end
+
+ function unseat()
+    local h = lp.Character and lp.Character:FindFirstChildOfClass('Humanoid')
+    if h and h.SeatPart then
+        pcall(function() h.Sit = false end)
+        pcall(function() h:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        for _ = 1, 30 do
+            if not h.SeatPart then break end
+            task.wait(0.05)
+        end
+    end
+end
+
+ function waitCarsZero()
+    for _ = 1, 80 do
+        local count = 0
+        local folder = Workspace:FindFirstChild('Vehicles')
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                if model:GetAttribute('OwnerUserId') == lp.UserId then count += 1 end
+            end
+        end
+        if count == 0 then return true end
+        task.wait(0.1)
+    end
+    return false
+end
+
+ function invokeWithTimeout(net, payload, limit)
+    local box = { done = false }
+    task.spawn(function()
+        local ok, res = pcall(function()
+            local p = net.invoke(payload)
+            if type(p) == 'table' and type(p.await) == 'function' then return p:await() end
+            return p
+        end)
+        box.ok, box.value, box.done = ok, res, true
+    end)
+    local t0 = os.clock()
+    while not box.done and os.clock() - t0 < (limit or 3) do
+        task.wait(0.05)
+    end
+    return box.done
+end
+
+ function quitJob()
+    clearMovers()
+    clearPassable()
+    unseat()
+    invokeWithTimeout(WorksNet.Quit, {}, 3)
+    waitCarsZero()
+end
+
+ function hire()
+    local branch = lp:GetAttribute('WorkBranch') or 'Tardery'
+    invokeWithTimeout(WorksNet.Hire, { workId = 'tardery-taxi', branchId = branch }, 5)
+end
+
+ function sit(car)
+    local seat = car:FindFirstChild('VehicleSeat', true)
+    if not seat then return false end
+    local anchor = seat:FindFirstChild('PromptLocation')
+    local prompt = anchor and anchor:FindFirstChildWhichIsA('ProximityPrompt')
+    if not prompt then
+        for _, obj in ipairs(car:GetDescendants()) do
+            if obj:IsA('ProximityPrompt') then prompt = obj anchor = obj.Parent break end
+        end
+    end
+    local hr = lp.Character and lp.Character:FindFirstChild('HumanoidRootPart')
+    if not hr or not anchor or not prompt then return false end
+    ensureStreamed(anchor.WorldCFrame.Position, 0.2)
+    pcall(function() hr.CFrame = anchor.WorldCFrame + Vector3.new(0, 1, 0) end)
+    task.wait(0.5)
+    pcall(function() prompt.RequiresLineOfSight = false end)
+    pcall(function() fireproximityprompt(prompt) end)
+    for _ = 1, 60 do
+        if seat.Occupant and seat.Occupant.Parent == lp.Character then return true end
+        task.wait(0.1)
+    end
+    return false
+end
+
+ function onEvent(e)
+    if type(e) ~= 'table' then return end
+    if e.kind == 'fares' then
+        local list = {}
+        for _, f in ipairs(e.fares or {}) do
+            if f and f.position then
+                list[#list + 1] = {
+                    id = f.id,
+                    position = Vector3.new(f.position.x, f.position.y, f.position.z),
+                    band = f.band
+                }
+            end
+        end
+        fares = list
+    elseif e.kind == 'board' then
+        stats.boards += 1
+    elseif e.kind == 'ride' then
+        if e.position then
+            ride = {
+                id = e.id or 0,
+                position = Vector3.new(e.position.x, e.position.y, e.position.z),
+                seconds = e.seconds or 0,
+                legStuds = e.legStuds or 0
+            }
+            stats.rides += 1
+        end
+    elseif e.kind == 'drop' then
+        ride = nil
+        stats.drops += 1
+        stats.cents += e.cents or 0
+    elseif e.kind == 'bail' then
+        ride = nil
+        stats.bails += 1
+    elseif e.kind == 'shift' then
+    end
+end
+
+ function makePassable(car, root, dir, dist)
+    if dist < 14 then return end
+    local ignore = { root }
+    for _, obj in ipairs(car:GetDescendants()) do
+        if obj:IsA('BasePart') then ignore[#ignore + 1] = obj end
+    end
+    local ray = Ray.new(root.Position + Vector3.new(0, 2, 0), dir * math.min(dist, 24))
+    local hit = Workspace:FindPartOnRayWithIgnoreList(ray, ignore)
+    if not hit or not hit.CanCollide then return end
+    if hit:IsDescendantOf(Workspace.Terrain) then return end
+    local n = hit.Name:lower()
+    if n:find('road') or n:find('floor') or n:find('ground') or n:find('sidewalk') then return end
+    if disabledParts[hit] then return end
+    disabledParts[hit] = hit.CanCollide
+    pcall(function() hit.CanCollide = false end)
+    task.delay(3, function()
+        if disabledParts[hit] ~= nil then
+            pcall(function() hit.CanCollide = disabledParts[hit] end)
+            disabledParts[hit] = nil
+        end
+    end)
+end
+
+ function driveTo(car, target, isRide, my)
+    local root = rootOf(car)
+    if not root then return 'noroot' end
+
+    ensureMovers(car)
+    ensureStreamed(target, 0.2)
+
+    local t0 = os.clock()
+    local baseTimeout = isRide and math.min((ride and ride.seconds or 30) + 10, 120) or 50
+    local travelTimeout = math.min((target - root.Position).Magnitude / math.max(baseSpeed + 2, 1) + 20, 600)
+    local timeout = math.max(baseTimeout, travelTimeout)
+    local lastStream = os.clock()
+    local arriveDist = isRide and 7 or 6
+    local stuckSince = os.clock()
+    local bestDist = math.huge
+
+    while running and token == my do
+        local delta = target - root.Position
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local dist = flat.Magnitude
+        local dir = dist > 0.001 and flat.Unit or Vector3.new(0, 0, 0)
+
+        if dist < bestDist - 0.5 then
+            bestDist = dist
+            stuckSince = os.clock()
+        end
+
+        if os.clock() - lastStream > 2 then
+            lastStream = os.clock()
+            task.spawn(function()
+                pcall(function() lp:RequestStreamAroundAsync(target, 5) end)
+            end)
+        end
+
+        if dist <= arriveDist then
+            for _ = 1, 30 do
+                if not running or token ~= my then break end
+                pcall(function()
+                    root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                    root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+                end)
+                holdStill(root)
+                if isRide and not ride then break end
+                if not isRide and ride then break end
+                task.wait(0.08)
+            end
+            return 'arrived'
+        end
+
+        local look = root.CFrame.LookVector
+        local err = math.atan2(look:Cross(dir).Y, look:Dot(dir))
+        local yawRate = clamp(err * 2.2, -2.4, 2.4)
+
+        local speed = isRide and baseSpeed or (baseSpeed + 2)
+        applyMotion(root, dir.X * speed, dir.Z * speed, yawRate)
+
+        makePassable(car, root, dir, dist)
+
+        if os.clock() - stuckSince > 9 or os.clock() - t0 > timeout then
+            return 'timeout'
+        end
+        task.wait(0.08)
+    end
+
+    holdStill(root)
+    return 'stop'
+end
+
+ function start()
+    if getgenv().TAXI_AF_ACTIVE == false then return end
+    farmEnabled = true
+    token += 1
+    local my = token
+
+     function active()
+        return token == my and getgenv().TAXI_AF_ACTIVE ~= false
+    end
+
+    running = false
+    hoverY = nil
+    clearMovers()
+    clearPassable()
+    restoreWorldCollisions()
+    dropConn()
+    quitJob()
+    if not active() then return end
+
+    fares = {}
+    ride = nil
+
+    local works = Workspace:FindFirstChild('Works')
+    local tardery = works and works:FindFirstChild('Tardery')
+    local spawnPart = tardery and tardery:FindFirstChild('Spawn')
+    if spawnPart then ensureStreamed(spawnPart.Position, 0.5) end
+    if not active() then return end
+
+    conn = TaxiNet.Event.onClient(onEvent)
+    hire()
+    if not active() then return end
+
+    local car = nil
+    for i = 1, 120 do
+        if not active() then return end
+        car = findCar()
+        if car then break end
+        if i % 20 == 0 and spawnPart then ensureStreamed(spawnPart.Position, 0.2) end
+        task.wait(0.1)
+    end
+    if not car then
+        running = false
+        return
+    end
+    if not active() then return end
+
+    task.wait(1)
+    if not active() then return end
+    ensureStreamed(car:GetPivot().Position, 0.2)
+    if not active() then return end
+
+    running = true
+    disableWorldCollisions(car)
+    watchStreamedWorld(car, my)
+    ensureMovers(car)
+
+    local noCarSince = os.clock()
+    while active() do
+        car = findCar()
+        if not car then
+            if os.clock() - noCarSince > 4 then
+                task.spawn(start)
+                return
+            end
+            task.wait(0.5)
+            continue
+        end
+        noCarSince = os.clock()
+        ensureMovers(car)
+
+        local seat = car:FindFirstChild('VehicleSeat', true)
+        if not seat or not seat.Occupant or seat.Occupant.Parent ~= lp.Character then
+            if not sit(car) then
+                task.wait(1)
+                continue
+            end
+        end
+        if not active() then return end
+
+        local target, isRide = nil, false
+        if ride and ride.position then
+            target = ride.position
+            isRide = true
+        else
+            local best, bestDist = nil, math.huge
+            local root = rootOf(car)
+            local pos = root and root.Position
+            for _, f in ipairs(fares) do
+                local d = pos and (f.position - pos).Magnitude or f.position.Magnitude
+                if d < bestDist then best, bestDist = f, d end
+            end
+            if best then target = best.position end
+        end
+
+        if not target then
+            holdStill(rootOf(car))
+            task.wait(0.4)
+            continue
+        end
+
+        ensureStreamed(target, 0.2)
+        if not active() then return end
+
+        local result = driveTo(car, target, isRide, my)
+        if not active() then return end
+
+        if result == 'stop' then break end
+
+        if result == 'arrived' then
+            if isRide then
+                for _ = 1, 60 do
+                    if not ride or not active() then break end
+                    task.wait(0.1)
+                end
+            else
+                for _ = 1, 60 do
+                    if ride or not active() then break end
+                    task.wait(0.1)
+                end
+            end
+        elseif result == 'timeout' then
+            clearPassable()
+            task.wait(0.5)
+        end
+    end
+
+    holdStill(rootOf(car))
+end
+
+ function stop()
+    token += 1
+    running = false
+    farmEnabled = false
+    getgenv().TAXI_AF_ACTIVE = false
+
+    clearMovers()
+    clearPassable()
+    dropConn()
+    quitJob()
+
+    local restored = restoreWorldCollisions()
+end
+
+getgenv().TAXI_AF_START = start
+getgenv().TAXI_AF_STOP = stop
+getgenv().TAXI_AF_SET_SPEED = setSpeed
+getgenv().TAXI_AF_STATE = function()
+    return {
+        running = running,
+        fares = #fares,
+        fareList = fares,
+        ride = ride,
+        riding = ride ~= nil,
+        speed = baseSpeed,
+        stats = stats
+    }
+end
+
+pcall(function()
+    local old = getgenv().TAXI_AF_RESPAWN_CONN
+    if old then old:Disconnect() end
+end)
+
+local respawnConn = nil
+pcall(function()
+    respawnConn = lp.CharacterAdded:Connect(function()
+        task.delay(3, function()
+            if getgenv().TAXI_AF_ACTIVE ~= true then return end
+            if running then return end
+            task.spawn(start)
+        end)
+    end)
+    getgenv().TAXI_AF_RESPAWN_CONN = respawnConn
+end)
+
+getgenv().TAXI_AF_ENABLE = function(enabled)
+    if enabled then
+        if getgenv().TAXI_AF_ACTIVE == true and running then return end
+        getgenv().TAXI_AF_ACTIVE = true
+        farmEnabled = true
+        task.spawn(start)
+    else
+        if getgenv().TAXI_AF_ACTIVE == false and not running then return end
+        stop()
+    end
+end
+
+local Tab = Window:CreateTab("Taxi AutoFarm")
+
+Tab:CreateToggle({
+    Name = "Activar auto-farm",
+    CurrentValue = false,
+    Callback = function(v)
+        getgenv().TAXI_AF_ENABLE(v)
+    end
+})
+
+Tab:CreateSlider({
+    Name = "Velocidad",
+    Range = {10, 220},
+    Increment = 1,
+    Suffix = " studs/s",
+    CurrentValue = 100,
+    Callback = function(v)
+        getgenv().TAXI_AF_SET_SPEED(v)
+    end
+})
+
 
 local JanitorNet, JanitorConfig
 local JanitorAvailable = false
