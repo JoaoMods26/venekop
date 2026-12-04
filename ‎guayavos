@@ -3256,6 +3256,10 @@ local CourierConfig = {
     InitialWorkTimeout = 15
 }
 
+
+local function syncCourierEnabled()
+    CourierConfig.Enabled = CourierConfig.DriveEnabled or CourierConfig.ThrowEnabled
+end
 local courierState = {
     currentTask = "idle",
     paused = false,
@@ -3296,6 +3300,54 @@ local CourierRecoveryConfig = {
     courierTargetPos = nil
     _G.CourierTarget = nil
     _G.CourierBusy = false
+    _G.CourierBusySince = nil
+end
+
+local function setCourierDriveMode(state)
+    CourierConfig.DriveEnabled = state and true or false
+    syncCourierEnabled()
+
+    if CourierConfig.DriveEnabled then
+        courierState.paused = false
+        courierState.consecutiveFailedRecoveries = 0
+        courierState.lastRecoveryTime = 0
+        courierState.initialStuckSince = nil
+        courierState.resetInProgress = false
+        startCourierPromptNoCooldown()
+        bindCourierCharacterWatcher()
+        startCourierWatchdog()
+    else
+        stopCourierWatchdog()
+        stopCourierDrive()
+        setWorldCollision(false)
+        courierMountInProgress = false
+        courierState.inVehicle = false
+        courierState.currentSeat = nil
+        courierState.vehiclePart = nil
+        courierState.vehicleModel = nil
+        courierState.seatOffset = nil
+        courierTargetPos = nil
+        courierState.currentTask = "Inactivo"
+        courierState.initialStuckSince = nil
+        pcall(function() NoclipSystem:ReleaseAuto() end)
+        if not CourierConfig.ThrowEnabled then
+            stopCourierPromptNoCooldown()
+        end
+    end
+end
+
+local function setCourierThrowMode(state)
+    CourierConfig.ThrowEnabled = state and true or false
+    syncCourierEnabled()
+    if CourierConfig.ThrowEnabled then
+        startCourierPromptNoCooldown()
+    else
+        _G.CourierBusy = false
+        _G.CourierBusySince = nil
+        if not CourierConfig.DriveEnabled then
+            stopCourierPromptNoCooldown()
+        end
+    end
 end
 
  function getCourierCharacterParts()
@@ -3382,7 +3434,7 @@ do
             while true do
                 task.wait(0.2)
 
-                if not CourierConfig.Enabled then
+                if not CourierConfig.ThrowEnabled then
                     continue
                 end
 
@@ -3396,7 +3448,12 @@ do
                 end
 
                 if _G.CourierBusy then
-                    continue
+                    if _G.CourierBusySince and (tick() - _G.CourierBusySince) > 3 then
+                        _G.CourierBusy = false
+                        _G.CourierBusySince = nil
+                    else
+                        continue
+                    end
                 end
 
                 local diff = target - root.Position
@@ -3404,11 +3461,12 @@ do
 
                 if distance <= CourierConfig.ThrowDistance then
                     if distance < 0.001 then
-                        clearCourierTarget()
+                        _G.CourierTarget = nil
                         continue
                     end
 
                     _G.CourierBusy = true
+                    _G.CourierBusySince = tick()
 
                     local generation = courierState.targetGeneration
                     local direction = diff.Unit
@@ -3426,18 +3484,34 @@ do
 
                     if not okInvoke or not result then
                         _G.CourierBusy = false
+                        _G.CourierBusySince = nil
                     else
-                        result:andThen(function()
-                            if generation == courierState.targetGeneration then
+                        local resolved = false
+                        local function finish(clearByGeneration)
+                            if resolved then return end
+                            resolved = true
+                            if clearByGeneration and generation == courierState.targetGeneration then
                                 _G.CourierTarget = nil
                             end
                             _G.CourierBusy = false
-                        end):catch(function()
-                            if generation == courierState.targetGeneration then
-                                _G.CourierTarget = nil
-                            end
-                            _G.CourierBusy = false
+                            _G.CourierBusySince = nil
+                        end
+
+                        local okThen = pcall(function()
+                            result:andThen(function() finish(true) end):catch(function() finish(true) end)
                         end)
+
+                        if not okThen then
+                            finish(true)
+                        else
+                            task.delay(3, function()
+                                if not resolved then
+                                    _G.CourierBusy = false
+                                    _G.CourierBusySince = nil
+                                    resolved = true
+                                end
+                            end)
+                        end
                     end
                 end
             end
@@ -3544,7 +3618,7 @@ end
     local start = tick()
 
     while tick() - start < timeout do
-        if not CourierConfig.Enabled then
+        if not CourierConfig.DriveEnabled then
             return nil
         end
 
@@ -3627,7 +3701,7 @@ local courierVehicleMaintainConn = nil
         end)
 
         vehicleModel.DescendantAdded:Connect(function(newPart)
-            if not CourierConfig.Enabled then
+            if not CourierConfig.DriveEnabled then
                 return
             end
 
@@ -3703,7 +3777,7 @@ local courierWorldDescendantConn = nil
         end
 
         courierWorldMaintainConn = task.spawn(function()
-            while courierState.worldNoclipApplied and CourierConfig.Enabled do
+            while courierState.worldNoclipApplied and CourierConfig.DriveEnabled do
                 for part in pairs(courierState.originalWorldCollisions) do
                     if part and part.Parent then
                         if part.CanCollide then
@@ -3838,7 +3912,7 @@ end
     local currentSpeed = 0
 
     courierDriveConn = RunService.Heartbeat:Connect(function(dt)
-        if not CourierConfig.Enabled or courierState.paused then
+        if not CourierConfig.DriveEnabled or courierState.paused then
             if vehiclePart and vehiclePart.Parent then
                 pcall(function()
                     vehiclePart.AssemblyLinearVelocity = Vector3.zero
@@ -3999,7 +4073,7 @@ end
     end
 
     for attempt = 1, CourierConfig.InitialRecoveryAttempts do
-        if not CourierConfig.Enabled then
+        if not CourierConfig.DriveEnabled then
             return nil
         end
 
@@ -4051,7 +4125,7 @@ end
 end
 
  function courierResetAfterInitialTimeout()
-    if courierState.resetInProgress or not CourierConfig.Enabled then
+    if courierState.resetInProgress or not CourierConfig.DriveEnabled then
         return false
     end
 
@@ -4090,7 +4164,7 @@ end
             courierState.initialStuckSince = nil
 
             local newHum = newChar:WaitForChild("Humanoid", 5)
-            if newHum and CourierConfig.Enabled then
+            if newHum and CourierConfig.DriveEnabled then
                 removeCourierPromptCooldowns()
             end
             courierMountInProgress = false
@@ -4104,6 +4178,10 @@ end
 end
 
  function courierRecoverToVehicle()
+    if not CourierConfig.DriveEnabled then
+        return false
+    end
+
     if courierMountInProgress then
         return false
     end
@@ -4201,10 +4279,10 @@ end
     courierWatchdogActive = true
 
     task.spawn(function()
-        while CourierConfig.Enabled and courierWatchdogActive do
+        while (CourierConfig.DriveEnabled or CourierConfig.ThrowEnabled) and courierWatchdogActive do
             task.wait(0.25)
 
-            if not CourierConfig.Enabled or courierState.paused then
+            if not CourierConfig.DriveEnabled or courierState.paused then
                 continue
             end
 
@@ -4245,25 +4323,25 @@ end
 
  function courierMainLoop()
     bindCourierCharacterWatcher()
-    clearCourierTarget()
 
+    courierTargetPos = nil
     courierState.currentTask = "Yendo al punto inicial"
 
     local seat = forceInitialPromptRetry()
 
-    if not CourierConfig.Enabled then
+    if not CourierConfig.DriveEnabled then
         return
     end
 
     if not seat then
-        courierState.currentTask = "No se pudo montar"
-        CourierConfig.Enabled = false
+        courierState.currentTask = "No se pudo montar (solo conducción)"
+        setCourierDriveMode(false)
         return
     end
 
     if not prepareCourierVehicleState(seat) then
         courierState.currentTask = "No se pudo preparar vehiculo"
-        CourierConfig.Enabled = false
+        setCourierDriveMode(false)
         return
     end
 
@@ -4272,7 +4350,7 @@ end
 
     startCourierWatchdog()
 
-    while CourierConfig.Enabled do
+    while CourierConfig.DriveEnabled do
         if courierState.paused then
             RunService.Heartbeat:Wait()
             continue
@@ -4360,55 +4438,42 @@ end
         task.wait(CourierConfig.RingScanInterval)
     end
 
-    stopCourierWatchdog()
-    clearCourierTarget()
     stopCourierDrive()
-
     courierState.inVehicle = false
     courierState.currentSeat = nil
-    courierState.currentTask = "Inactivo"
-
-    stopCourierPromptNoCooldown()
+    courierState.currentTask = CourierConfig.ThrowEnabled and "Solo arrojar" or "Inactivo"
+    if not CourierConfig.ThrowEnabled then
+        stopCourierWatchdog()
+        stopCourierPromptNoCooldown()
+    end
 end
 
  function startCourier()
-    if CourierConfig.Enabled then
-        return
+    -- compat: activa ambos modos (conducción + arrojar)
+    setCourierThrowMode(true)
+    if not CourierConfig.DriveEnabled then
+        setCourierDriveMode(true)
+        task.spawn(function()
+            local ok, err = pcall(courierMainLoop)
+            if not ok then
+                warn("❌ Error en Repartidor (conducción):", err)
+                stopCourierDrive()
+                setWorldCollision(false)
+                courierState.inVehicle = false
+            end
+        end)
     end
-
-    CourierConfig.Enabled = true
-    courierState.paused = false
-    courierState.consecutiveFailedRecoveries = 0
-    courierState.lastRecoveryTime = 0
-    courierState.initialStuckSince = nil
-    courierState.resetInProgress = false
-    courierMountInProgress = false
-
-    startCourierPromptNoCooldown()
-
-    task.spawn(function()
-        local ok, err = pcall(courierMainLoop)
-
-        if not ok then
-            warn("❌ Error en Repartidor:", err)
-            stopCourierDrive()
-            setWorldCollision(false)
-            courierState.inVehicle = false
-        end
-    end)
 end
 
  function stopCourier()
-    CourierConfig.Enabled = false
+    setCourierDriveMode(false)
+    setCourierThrowMode(false)
     courierState.paused = false
     courierMountInProgress = false
     courierState.initialStuckSince = nil
     courierState.resetInProgress = false
-
-    clearCourierTarget()
-
-    stopCourierWatchdog()
-    stopCourierPromptNoCooldown()
+    courierTargetPos = nil
+    _G.CourierTarget = nil
 
     if courierDeathConn then
         courierDeathConn:Disconnect()
@@ -4420,22 +4485,13 @@ end
         courierCharacterConn = nil
     end
 
-    setWorldCollision(false)
-    stopCourierDrive()
-
-    courierState.inVehicle = false
-    courierState.currentSeat = nil
-    courierState.vehiclePart = nil
-    courierState.vehicleModel = nil
-    courierState.seatOffset = nil
-
     pcall(function()
         NoclipSystem:ReleaseAuto()
     end)
 end
 
  function togglePauseCourier()
-    if not CourierConfig.Enabled then
+    if not CourierConfig.DriveEnabled then
         return
     end
 
@@ -4443,7 +4499,7 @@ end
 
     JmodsLib:Notify({
         Title = courierState.paused and "Repartidor Pausado" or "Repartidor Reanudado",
-        Content = courierState.paused and "El reparto se detuvo temporalmente" or "Continuando reparto",
+        Content = courierState.paused and "La conducción se detuvo temporalmente" or "Continuando conducción",
         Duration = 2
     })
 end
@@ -4458,23 +4514,21 @@ end
 
 local CourierTab = Window:CreateTab("Repartidor")
 
-CourierTab:CreateSection("Control Repartidor")
+CourierTab:CreateSection("Modos")
 
 CourierTab:CreateToggle({
-    Name = "Activar Repartidor",
+    Name = "Activar Repartidor (Ambos)",
     CurrentValue = false,
     Callback = function(state)
         if state then
             startCourier()
-
             JmodsLib:Notify({
                 Title = "Repartidor ON",
-                Content = "Subiendo al vehiculo...",
+                Content = "Conducción + arrojar activados",
                 Duration = 3
             })
         else
             stopCourier()
-
             JmodsLib:Notify({
                 Title = "Repartidor OFF",
                 Content = "Detenido",
@@ -4484,8 +4538,46 @@ CourierTab:CreateToggle({
     end
 })
 
+CourierTab:CreateToggle({
+    Name = "Solo Conducir",
+    CurrentValue = false,
+    Callback = function(state)
+        if state then
+            if not CourierConfig.DriveEnabled then
+                setCourierDriveMode(true)
+                task.spawn(function()
+                    local ok, err = pcall(courierMainLoop)
+                    if not ok then
+                        warn("❌ Error en Repartidor (conducción):", err)
+                        stopCourierDrive()
+                        setWorldCollision(false)
+                        courierState.inVehicle = false
+                    end
+                end)
+            end
+            JmodsLib:Notify({ Title = "Conducción ON", Content = "Auto manejo activado", Duration = 2 })
+        else
+            setCourierDriveMode(false)
+            JmodsLib:Notify({ Title = "Conducción OFF", Content = "Auto manejo detenido", Duration = 2 })
+        end
+    end
+})
+
+CourierTab:CreateToggle({
+    Name = "Solo Arrojar",
+    CurrentValue = false,
+    Callback = function(state)
+        setCourierThrowMode(state)
+        JmodsLib:Notify({
+            Title = state and "Arrojar ON" or "Arrojar OFF",
+            Content = state and "Arroja al entrar en la distancia configurada" or "Auto arrojar detenido",
+            Duration = 2
+        })
+    end
+})
+
 CourierTab:CreateKeybind({
-    Name = "Pausar/Reanudar Repartidor",
+    Name = "Pausar/Reanudar Conducción",
     CurrentKeybind = "P",
     Callback = function()
         togglePauseCourier()
